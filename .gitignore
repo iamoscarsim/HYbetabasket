@@ -1,0 +1,5 @@
+.auth/
+runs/
+__pycache__/
+*.log
+scratch-*.py

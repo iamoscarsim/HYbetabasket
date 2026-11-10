@@ -1,0 +1,4 @@
+# Stage 1: drives your logged-in browser to capture tear sheets as HTML.
+playwright>=1.40
+# Stage 3: builds runs/<date>/scorecards/HY_Scorecard.xlsx.
+openpyxl>=3.1

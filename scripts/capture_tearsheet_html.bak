@@ -1,0 +1,281 @@
+#!/usr/bin/env python3
+"""
+Stage 1b: capture each tear sheet's on-screen page as HTML + visible text.
+
+The FinDox "Full Tear Sheet" PDF export is image-only (screenshots), so the
+PDF path needs OCR. The on-screen tear sheet page, however, is real HTML text
+— verified 100% content-complete vs the PDF (80+ values, character-exact).
+This script walks the same search -> Fundamentals -> tear sheet click-path as
+the PDF downloader, but instead of clicking the download button it scrolls the
+page (to trigger lazy rendering) and saves:
+
+    runs/<YYYYMMDD>/capture/<stem>.html   raw page source (fallback / audit)
+    runs/<YYYYMMDD>/capture/<stem>.txt    visible text (the extraction source)
+
+Reads the run's own companies.txt (runs/<YYYYMMDD>/companies.txt) — see runs.py
+for the run-folder model. A merged manifest.csv is rewritten after every
+company, and re-runs skip companies whose capture already passed the sanity
+checks. On disruption: re-run the same command (add --run <YYYYMMDD> if the run
+started on an earlier day) — never point this at a fresh folder to recover.
+
+Sanity checks per capture (fail -> status "bad-capture", retried on re-run):
+text length >= 8000 chars and required sections present (Capital Structure,
+Financial Summary, Liquidity).
+
+Usage
+-----
+    python scripts/capture_tearsheet_html.py                  # today's run
+    python scripts/capture_tearsheet_html.py --run 20260725   # resume an earlier run
+    python scripts/capture_tearsheet_html.py --redo           # recapture everything
+    python scripts/capture_tearsheet_html.py --headless       # hide the browser window
+"""
+
+from __future__ import annotations
+
+import argparse
+import csv
+import random
+import re
+import sys
+import time
+from pathlib import Path
+
+from playwright.sync_api import sync_playwright
+
+from octus_tearsheet import (
+    launch, open_app, app_signed_out, _type_search, dismiss_no_access, human_pause,
+    _alias_fundamentals_row,
+)
+
+import runs
+
+TS_URL = re.compile(r"fundamentals-v2/\d+/tear-sheet")
+MIN_TEXT_CHARS = 8000
+# "Footnotes" closes every complete tear sheet, so it doubles as the
+# end-of-page sentinel: without it the sanity check accepted pages that had
+# stopped rendering partway down (see capture()).
+REQUIRED_SECTIONS = ["Capital Structure", "Financial Summary", "Liquidity", "Footnotes"]
+MANIFEST_FIELDS = ["requested_name", "file", "chars", "status", "note"]
+
+
+def worklist(rd: Path) -> list[tuple[str, str, str, str]]:
+    """(requested_name, file stem, findox_name, hint_status) for every company
+    in this run's companies.txt.
+
+    aliases.csv (project root, the one cross-run file) only enriches entries: a
+    stable file stem so a company keeps its filename between runs, the FinDox
+    alias (e.g. IHO Verwaltung -> Schaeffler) used as a fallback search term,
+    and a known `no-access` status so those names aren't pointlessly
+    re-searched. Companies with no alias row get a stem derived from their name.
+    """
+    hints = runs.load_aliases()
+    items = []
+    for name in runs.read_companies(rd):
+        h = hints.get(name, {})
+        items.append((name, runs.stem_for(name, h),
+                      (h.get("findox_name") or "").strip(),
+                      (h.get("status") or "").strip()))
+    return items
+
+
+def load_manifest(man: Path) -> dict[str, dict]:
+    rows: dict[str, dict] = {}
+    if man.exists():
+        with man.open(newline="", encoding="utf-8") as f:
+            for r in csv.DictReader(f):
+                if r.get("requested_name"):
+                    rows[r["requested_name"]] = dict(r)
+    return rows
+
+
+def save_manifest(man: Path, rows: dict[str, dict]) -> None:
+    with man.open("w", newline="", encoding="utf-8") as f:
+        w = csv.DictWriter(f, fieldnames=MANIFEST_FIELDS, extrasaction="ignore")
+        w.writeheader()
+        w.writerows(rows.values())
+
+
+def goto_tearsheet(page, name: str) -> bool:
+    """Search -> Fundamentals tab -> result row -> tear sheet URL. Same flow
+    the PDF downloader uses, minus the download click."""
+    fund = page.get_by_role("tab", name=re.compile("Fundamentals", re.I))
+    T0 = time.time()
+    for _att in range(3):
+        print(f"     [t+{time.time()-T0:.0f}s] attempt {_att+1}: search", flush=True)
+        if not _type_search(page, name):
+            open_app(page)
+            continue
+        try:
+            fund.first.wait_for(state="visible", timeout=12000)
+            human_pause(0.4, 0.8)
+            fund.first.click(timeout=5000)
+            human_pause(1.0, 1.8)
+            core, first = re.escape(name), re.escape(name.split()[0])
+            row = None
+            started = time.time()
+            deadline = started + 10
+            while time.time() < deadline and row is None:
+                for pat in (rf"{core}.*\|", rf"{first}.*\|"):
+                    loc = page.get_by_text(re.compile(pat, re.I))
+                    try:
+                        if loc.count() > 0 and loc.first.is_visible():
+                            row = loc.first
+                            break
+                    except Exception:
+                        pass
+                # FinDox lists some issuers under other names (Reworld ->
+                # Covanta, IHO Verwaltung -> Schaeffler): after 5s accept the
+                # top dropdown suggestion, same as the PDF downloader does.
+                if row is None and time.time() > started + 5:
+                    row = _alias_fundamentals_row(page)
+                if row is None:
+                    human_pause(0.6, 1.2)
+            if row is None:
+                open_app(page)
+                continue
+            print(f"     [t+{time.time()-T0:.0f}s] row found, clicking", flush=True)
+            row.click(timeout=5000)
+        except Exception:
+            open_app(page)
+            continue
+        wait_until = time.time() + 35
+        while time.time() < wait_until:
+            if TS_URL.search(page.url):
+                return True
+            # The row click can open the tear sheet in a NEW tab: take its URL,
+            # close the extra tab(s), and load it in the working tab.
+            extra = [p for p in page.context.pages if p is not page]
+            if extra and int(time.time()) % 5 == 0:
+                print("     tabs:", [p.url[:90] for p in extra], "| main:", page.url[:90], flush=True)
+            hit = next((p.url for p in extra if TS_URL.search(p.url)), None)
+            if hit:
+                print(f"     [t+{time.time()-T0:.0f}s] new tab url taken", flush=True)
+                for p in extra:
+                    try:
+                        p.close()
+                    except Exception:
+                        pass
+                page.goto(hit, wait_until="domcontentloaded")
+                return True
+            if dismiss_no_access(page):
+                return False
+            page.wait_for_timeout(500)
+        open_app(page)
+    return False
+
+
+def capture(page) -> tuple[str, str]:
+    """Scroll the tear sheet to force full render, return (html, text)."""
+    try:
+        page.wait_for_load_state("networkidle", timeout=20000)
+    except Exception:
+        pass
+    page.wait_for_timeout(700)
+    try:
+        h = page.evaluate("() => document.body.scrollHeight")
+        for _ in range(0, int(h) + 1200, 1200):
+            page.mouse.wheel(0, 1200)
+            page.wait_for_timeout(200)
+        page.wait_for_timeout(600)
+    except Exception:
+        pass
+    return page.content(), page.inner_text("body")
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description="Capture tear sheet pages as HTML + text.")
+    ap.add_argument("--headless", action="store_true", help="Hide the browser window.")
+    ap.add_argument("--redo", action="store_true", help="Recapture even if a good capture exists.")
+    ap.add_argument("--delay", type=float, default=2.5, help="Base seconds between companies.")
+    runs.add_run_arg(ap)
+    args = ap.parse_args()
+
+    rd = runs.run_dir(args.run)
+    print(f"Run folder: {rd}")
+    items = worklist(rd)          # before mkdir: a run that can't start makes no folder
+    out_dir = runs.capture_dir(rd)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    man = out_dir / "manifest.csv"
+    rows = load_manifest(man)
+
+    todo = []
+    for name, stem, matched, hint_status in items:
+        prev = rows.get(name)
+        txt = out_dir / f"{stem}.txt"
+        if (not args.redo and prev and prev.get("status") == "ok"
+                and txt.exists() and txt.stat().st_size >= MIN_TEXT_CHARS):
+            print(f"  have  {name}")
+            continue
+        if not args.redo and (prev or {}).get("status") == "no-access":
+            print(f"  skip  {name} (no-access; --redo to re-check)")
+            continue
+        if not args.redo and prev is None and hint_status == "no-access":
+            # Known from the legacy PDF manifest — record it here too so the
+            # capture manifest is self-contained, and don't burn a search.
+            rows[name] = {"requested_name": name, "file": "", "chars": "0",
+                          "status": "no-access",
+                          "note": "Per aliases.csv; --redo to re-check."}
+            print(f"  skip  {name} (no-access per aliases.csv)")
+            continue
+        todo.append((name, stem, matched))
+    if rows:
+        save_manifest(man, rows)
+    if not todo:
+        print("Nothing to do — every company already has a good capture. (--redo to refresh.)")
+        return 0
+    print(f"{len(todo)} of {len(items)} to capture\n")
+
+    with sync_playwright() as p:
+        ctx = launch(p, headless=args.headless)
+        page = ctx.pages[0] if ctx.pages else ctx.new_page()
+        open_app(page)
+        if app_signed_out(page):
+            print("  Not signed in. Run:  python scripts/octus_tearsheet.py login")
+            ctx.close()
+            return 2
+
+        ok = 0
+        for i, (name, stem, matched) in enumerate(todo, 1):
+            print(f"[{i}/{len(todo)}] {name} ...", flush=True)
+            status, note, chars = "error", "", 0
+            try:
+                reached = goto_tearsheet(page, name)
+                if not reached and matched and matched.lower() != name.lower():
+                    print(f"   retrying under FinDox name: {matched}", flush=True)
+                    open_app(page)
+                    reached = goto_tearsheet(page, matched)
+                if reached:
+                    html, text = capture(page)
+                    chars = len(text)
+                    missing = [s for s in REQUIRED_SECTIONS if s.lower() not in text.lower()]
+                    if chars < MIN_TEXT_CHARS or missing:
+                        status = "bad-capture"
+                        note = f"chars={chars}, missing sections: {missing}"
+                    else:
+                        (out_dir / f"{stem}.html").write_text(html, encoding="utf-8")
+                        (out_dir / f"{stem}.txt").write_text(text, encoding="utf-8")
+                        status = "ok"
+                        ok += 1
+                        # Remember how this name resolved, for the next run.
+                        runs.record_alias(name, matched or name, stem)
+                else:
+                    status = "not-reached"
+                    note = f"tear sheet not reached (last URL {page.url[:60]})"
+            except Exception as e:
+                note = str(e)[:200]
+            print(f"   {status:<12} {chars} chars {note}")
+            rows[name] = {"requested_name": name, "file": f"{stem}.txt" if status == "ok" else "",
+                          "chars": str(chars), "status": status, "note": note}
+            save_manifest(man, rows)   # crash-safe: manifest current after every company
+            if i < len(todo):
+                open_app(page)
+                if args.delay > 0:
+                    time.sleep(args.delay + random.uniform(0, 1.5))
+
+        print(f"\nDone: {ok}/{len(todo)} captured into {out_dir}\\")
+        ctx.close()
+        return 0 if ok == len(todo) else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
