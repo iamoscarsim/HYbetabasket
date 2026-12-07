@@ -290,6 +290,23 @@ python scripts/build_scorecard.py
    fill in a Fin Metrics score (the schema needs one), but it no longer
    counts.
 
+   **Only the LTM column counts — a blank is missing, not borrowed
+   (2026-12-07).** Octus fills a new quarter in pieces: income statement
+   first, then cash flow, then debt, so the LTM cell of a row can sit at `-`
+   for weeks after the issuer reports. The formula used to read the last
+   *numeric* cell, which quietly fell back to the prior full year: Allison's
+   Nov-2026 sheet had LTM cash interest blank, so FY2025 interest (before the
+   Dana deal debt) gave 10.3x coverage and a fortress 5; once Octus filled it
+   the real figure was 6.7x and a 4. Now:
+   - blank LTM **EBITDA, cash interest or GAAP FCF** → the formula stands
+     down, the scorer's score is kept, and the evidence cell and console both
+     say which input was missing;
+   - blank LTM **net leverage** → leverage is left out of the average (no
+     fortress 5 possible) and flagged.
+
+   A flagged name is a data gap at Octus, not a scoring call — check the
+   issuer's own release before leaning on its Fin Metrics.
+
    **Stale filing basis — when the sheet outlives the obligor.** If a tear
    sheet's filing date basis is **more than two quarters behind the run**, stop
    and find out why before scoring it; `build_scorecard.py` flags these on the

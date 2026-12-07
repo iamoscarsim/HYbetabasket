@@ -323,7 +323,14 @@ def collect_sources(row: dict) -> None:
 # average judgment across 173 issuers (within 1 point for 99%, no net bias)
 # while giving the same answer every time.
 #
-# Three grades, each 1–5, from the LTM (last) column of the tear-sheet tables:
+# Three grades, each 1–5, from the LTM (last) column of the tear-sheet tables.
+# ONLY that column (2026-12-07): a blank LTM cell is MISSING, never filled from
+# an older column. The old "last numeric cell" lookup silently fell back to the
+# prior full year when Octus had not yet populated LTM — Allison's Nov-2026
+# coverage read FY2025 interest (pre-Dana-deal debt) as 10.3x and scored a
+# fortress 5; the real LTM was 6.7x. Missing EBITDA / interest / FCF => the
+# formula stands down and the scorer's score is kept, flagged. Missing net
+# leverage => leverage is left out (no fortress possible), flagged.
 #   leverage  = Net Leverage:  ≤3x 5 · ≤4x 4 · ≤5x 3 · ≤6.5x 2 · above 1
 #                              (net cash = 5)
 #   coverage  = Reported EBITDA (Mgmt) ÷ Cash Interest — reported, not
@@ -357,22 +364,31 @@ def table_num(cell: str) -> float | None:
 
 
 def ltm(md: str, row_name: str) -> float | None:
-    """Last numeric cell of a tear-sheet table row — the LTM column."""
+    """The LTM (last) cell of a tear-sheet table row, or None when the row is
+    absent or that cell is blank ("-"). Never reads an earlier column."""
     prefix = f"| {row_name} |"
     for line in md.splitlines():
         if line.startswith(prefix):
-            cells = [c for c in line.strip().strip("|").split("|")[1:]]
-            for c in reversed(cells):
-                v = table_num(c)
-                if v is not None:
-                    return v
-            return None
+            cells = line.strip().strip("|").split("|")[1:]
+            return table_num(cells[-1]) if cells else None
     return None
 
 
+FIN_INPUTS = {"Net Leverage": "net leverage",
+              "Reported EBITDA (Mgmt)": "reported EBITDA",
+              "Cash Interest": "cash interest",
+              "GAAP FCF (CFO - Gross CAPEX)": "GAAP FCF"}
+
+
+def fin_missing(md: str) -> list[str]:
+    """Formula inputs whose LTM cell is blank or whose row is absent."""
+    return [label for row, label in FIN_INPUTS.items() if ltm(md, row) is None]
+
+
 def fin_formula(md: str) -> dict | None:
-    """Fin Metrics score + its inputs from a tear-sheet md, or None when the
-    tables needed are missing (the scorer's own score then stands, flagged)."""
+    """Fin Metrics score + its inputs from a tear-sheet md, or None when
+    EBITDA, interest or FCF is missing from the LTM column (the scorer's own
+    score then stands, flagged — see fin_missing())."""
     lev = ltm(md, "Net Leverage")
     rep = ltm(md, "Reported EBITDA (Mgmt)")
     interest = ltm(md, "Cash Interest")
@@ -395,7 +411,8 @@ def fin_formula(md: str) -> dict | None:
 
 def fin_point(f: dict) -> dict:
     """The formula's workings as a tear-sheet evidence point."""
-    lev = "n/a" if f["lev"] is None else f"{f['lev']:.2f}x"
+    lev = ("MISSING (LTM blank on tear sheet; left out)" if f["lev"] is None
+           else f"{f['lev']:.2f}x")
     cov = "no cash interest" if f["cov"] is None else f"{f['cov']:.2f}x"
     g = f["grades"]
     how = ("fortress rule: leverage ≤1.5x, coverage ≥8x, FCF positive"
@@ -467,12 +484,22 @@ def load_rows(factors_dir: Path) -> tuple[list[dict], list[str], list[str]]:
         md_stem = str(d.get("exposure", {}).get("scored_from_stem") or f.stem)
         md_path = factors_dir.parent.parent / "md" / f"{md_stem}.md"
         fm = d["factors"]["financial_metrics"]
-        formula = (fin_formula(md_path.read_text(encoding="utf-8"))
-                   if md_path.exists() else None)
+        md_text = md_path.read_text(encoding="utf-8") if md_path.exists() else ""
+        formula = fin_formula(md_text) if md_text else None
+        missing = fin_missing(md_text) if md_text else ["tear sheet md"]
         if formula is None:
             warnings.append(f"{name}: Fin Metrics formula inputs missing from "
-                            f"the tear sheet — scorer's score {fm['score']} kept")
+                            f"the tear sheet LTM column ({', '.join(missing)}) "
+                            f"— scorer's score {fm['score']} kept")
+            old = points(fm.get("evidence"))
+            fm["evidence"] = [{"text": "Formula not applied: LTM "
+                               f"{', '.join(missing)} blank on the tear sheet; "
+                               f"scorer's score {fm['score']} kept.",
+                               "src": "1P", "section": "Fin Summary"}] + old
         else:
+            if missing:
+                warnings.append(f"{name}: LTM {', '.join(missing)} blank on the "
+                                "tear sheet — left out of the Fin Metrics formula")
             scorer = fm["score"]
             fm["score"] = formula["score"]
             fm["confidence"] = "H"
@@ -734,7 +761,11 @@ def build_method(m) -> dict[str, int]:
             "interest, reported so add-backs cannot flatter it (≥4x 5, ≥3x "
             "4, ≥2x 3, ≥1.5x 2, below 1); GAAP FCF (positive 4, negative 2). "
             "Score = average of the three, rounded down; a 5 needs net "
-            "leverage ≤1.5x, coverage ≥8x and positive FCF. The evidence "
+            "leverage ≤1.5x, coverage ≥8x and positive FCF. Only the LTM "
+            "column is read: a blank LTM cell is treated as missing, never "
+            "filled from an older column — missing EBITDA, interest or FCF "
+            "keeps the scorer's score (flagged); missing net leverage is left "
+            "out of the average (flagged). The evidence "
             "cell shows the inputs and grades, then the scorer's own notes "
             "as context. No web input. Tag: (H) — every input is a table "
             "value."),
